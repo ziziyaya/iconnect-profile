@@ -1,0 +1,90 @@
+# =====================================================================
+# Deploy otomatis ke server lewat SSH (cPanel dengan SSH, atau VPS).
+#
+# Belum aktif sampai Anda mengisi "Secrets" di GitHub:
+#   Settings > Secrets and variables > Actions > New repository secret
+#     DEPLOY_HOST   : alamat server, mis. domainanda.com atau IP
+#     DEPLOY_USER   : user SSH (user cPanel / user VPS)
+#     DEPLOY_KEY    : private key SSH (isi file id_ed25519, lihat DEPLOY.md)
+#     DEPLOY_PATH   : folder project di server, mis. /home/namauser/iconnet
+#     DEPLOY_PORT   : (opsional) port SSH, default 22
+#
+# Berjalan setiap ada push ke branch main, atau manual lewat tab Actions > Deploy > Run workflow.
+# File .env, foto unggahan (storage/), dan database di server TIDAK ditimpa.
+# Di server dijalankan deploy.sh --tanpa-git: backup DB, migrasi baru saja, cache.
+# =====================================================================
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+    steps:
+      - name: Cek pengaturan server
+        id: cek
+        run: |
+          if [ -z "$DEPLOY_HOST" ]; then
+            echo "::notice::Secrets DEPLOY_* belum diisi, deploy dilewati. Lihat DEPLOY.md."
+            echo "siap=0" >> "$GITHUB_OUTPUT"
+          else
+            echo "siap=1" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.cek.outputs.siap == '1'
+
+      - uses: shivammathur/setup-php@v2
+        if: steps.cek.outputs.siap == '1'
+        with:
+          php-version: '8.3'
+          extensions: mbstring, pdo_mysql, bcmath, gd, fileinfo
+          tools: composer:v2
+
+      - name: Dependensi PHP (produksi)
+        if: steps.cek.outputs.siap == '1'
+        run: composer install --no-dev --optimize-autoloader --no-interaction --prefer-dist
+
+      - uses: actions/setup-node@v4
+        if: steps.cek.outputs.siap == '1'
+        with:
+          node-version: '20'
+          cache: npm
+
+      - name: Build CSS/JS
+        if: steps.cek.outputs.siap == '1'
+        run: npm ci --no-audit --no-fund && npm run build
+
+      - name: Siapkan SSH
+        if: steps.cek.outputs.siap == '1'
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.DEPLOY_KEY }}" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          ssh-keyscan -p "${{ secrets.DEPLOY_PORT || '22' }}" "${{ secrets.DEPLOY_HOST }}" >> ~/.ssh/known_hosts
+
+      - name: Kirim file ke server
+        if: steps.cek.outputs.siap == '1'
+        run: |
+          rsync -az --delete-after \
+            -e "ssh -i ~/.ssh/id_deploy -p ${{ secrets.DEPLOY_PORT || '22' }}" \
+            --exclude='.git/' --exclude='.github/' --exclude='node_modules/' --exclude='tests/' \
+            --exclude='.env' --exclude='/storage/' --exclude='/public/storage' \
+            --exclude='/bootstrap/cache/*.php' \
+            ./ "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}:${{ secrets.DEPLOY_PATH }}/"
+
+      - name: Jalankan deploy.sh di server
+        if: steps.cek.outputs.siap == '1'
+        run: |
+          ssh -i ~/.ssh/id_deploy -p "${{ secrets.DEPLOY_PORT || '22' }}" \
+            "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}" \
+            "cd '${{ secrets.DEPLOY_PATH }}' && mkdir -p storage/app/public storage/app/private storage/framework/cache/data storage/framework/sessions storage/framework/views storage/logs && bash deploy.sh --tanpa-git"
